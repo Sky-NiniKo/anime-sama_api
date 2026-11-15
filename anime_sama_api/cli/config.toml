@@ -14,8 +14,8 @@ max_retry_time = 1024
 
 # See https://github.com/yt-dlp/yt-dlp#format-selection
 # For example, if you want the lowest size, put "+size,+br,+res,+fps" in format_sort
-format = "all"
-format_sort = ""
+format = "bestvideo*+bestaudio/best"
+format_sort = "res"
 
 # What application to use to play
 internal_player_command = "mpv"
@@ -31,5 +31,5 @@ fragment = 3
 video = 5
 
 [players_hostname]
-prefers = []
+prefers = ["ansembed.net", "uqload.vc", "jamespatterncamera.com", "sendvid.com", "sibnet.ru"]
 bans = []

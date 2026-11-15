@@ -36,6 +36,7 @@ dependencies = [
     "httpx2>=2.16.0",
     "platformdirs>=4.13.5",
     "rich>=15.0.0",
+    "tomli-w>=1.2.0",
     "yt-dlp>=2026.8.19",
 ]
 

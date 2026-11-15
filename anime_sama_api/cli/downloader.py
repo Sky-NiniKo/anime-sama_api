@@ -122,6 +122,7 @@ def download(
             "format": video_format,
             "format_sort": format_sort.split(","),
             "continuedl": False,
+            "overwrite": False,
         }
         success = False
         for player in episode.consume_player(

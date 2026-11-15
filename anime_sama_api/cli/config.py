@@ -1,5 +1,6 @@
 # TODO: Allway hard to read but I can't find a better way to do it
 import logging
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +11,13 @@ from platformdirs import user_config_dir, user_downloads_dir
 from anime_sama_api.langs import Lang, lang2ids
 
 logger = logging.getLogger(__name__)
+
+
+MANAGED_KEYS = {
+    "format",
+    "format_sort",
+    "players_hostname",
+}
 
 
 @dataclass(frozen=True)
@@ -35,6 +43,78 @@ class Config:
     concurrent_downloads: dict[str, int]
 
 
+def sync_managed_config(
+    default_config_file: Path,
+    system_config_file: Path,
+) -> None:
+    """
+    Synchronise uniquement les options techniques entre :
+    - le config.toml du package installé
+    - le config.toml utilisateur (AppData / config système)
+
+    Les commentaires, lignes vides et préférences utilisateur sont conservés.
+    """
+
+    default_text = default_config_file.read_text(encoding="utf-8")
+    default_data = tomllib.loads(default_text)
+
+    # Premier lancement : on copie simplement le config du package
+    if not system_config_file.exists():
+        system_config_file.parent.mkdir(parents=True, exist_ok=True)
+        system_config_file.write_text(default_text, encoding="utf-8")
+        logger.info("Default config created at %s", system_config_file)
+        return
+
+    user_text = system_config_file.read_text(encoding="utf-8")
+    user_data = tomllib.loads(user_text)
+
+    # On vérifie si une option technique a changé
+    changed = any(
+        user_data.get(key) != default_data.get(key)
+        for key in MANAGED_KEYS
+    )
+
+    if not changed:
+        return
+
+    # 1. Mise à jour de format et format_sort
+    for key in ("format", "format_sort"):
+        pattern = re.compile(
+            rf"(?m)^(\s*{key}\s*=\s*).*$"
+        )
+
+        replacement = rf'\1"{default_data[key]}"'
+
+        if pattern.search(user_text):
+            user_text = pattern.sub(replacement, user_text, count=1)
+        else:
+            user_text += f'\n{key} = "{default_data[key]}"\n'
+
+    # 2. Mise à jour de la section [players_hostname]
+    section_pattern = re.compile(
+        r"(?ms)^\[players_hostname\].*?(?=^\[|\Z)"
+    )
+
+    default_section_match = re.search(
+        r"(?ms)^\[players_hostname\].*?(?=^\[|\Z)",
+        default_text,
+    )
+
+    if default_section_match:
+        user_text = section_pattern.sub(
+            default_section_match.group(0),
+            user_text,
+            count=1,
+        )
+
+    system_config_file.write_text(user_text, encoding="utf-8")
+
+    logger.info(
+        "Config file Up-to-Date : %s",
+        system_config_file,
+    )
+
+
 def load_config() -> Config:
     # 1. Load default config from the package
     default_config_file = Path(__file__).parent / "config.toml"
@@ -53,6 +133,9 @@ def load_config() -> Config:
     local_config = Path("config.toml")
     system_config_dir = Path(user_config_dir("anime-sama_api", appauthor=False))
     system_config_file = system_config_dir / "config.toml"
+
+    # Synchronisation technique avant lecture de la config utilisateur
+    sync_managed_config(default_config_file, system_config_file)
 
     user_config_data = {}
     if local_config.exists():
@@ -111,7 +194,6 @@ def load_config() -> Config:
     )
 
     # Ensure all required keys are present for Config dataclass
-    # (Checking against keys in Config.__annotations__ if necessary)
     return Config(**config_dict)
 
 
