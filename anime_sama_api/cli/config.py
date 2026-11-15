@@ -69,19 +69,14 @@ def sync_managed_config(
     user_data = tomllib.loads(user_text)
 
     # On vérifie si une option technique a changé
-    changed = any(
-        user_data.get(key) != default_data.get(key)
-        for key in MANAGED_KEYS
-    )
+    changed = any(user_data.get(key) != default_data.get(key) for key in MANAGED_KEYS)
 
     if not changed:
         return
 
     # 1. Mise à jour de format et format_sort
     for key in ("format", "format_sort"):
-        pattern = re.compile(
-            rf"(?m)^(\s*{key}\s*=\s*).*$"
-        )
+        pattern = re.compile(rf"(?m)^(\s*{key}\s*=\s*).*$")
 
         replacement = rf'\1"{default_data[key]}"'
 
@@ -91,9 +86,7 @@ def sync_managed_config(
             user_text += f'\n{key} = "{default_data[key]}"\n'
 
     # 2. Mise à jour de la section [players_hostname]
-    section_pattern = re.compile(
-        r"(?ms)^\[players_hostname\].*?(?=^\[|\Z)"
-    )
+    section_pattern = re.compile(r"(?ms)^\[players_hostname\].*?(?=^\[|\Z)")
 
     default_section_match = re.search(
         r"(?ms)^\[players_hostname\].*?(?=^\[|\Z)",
