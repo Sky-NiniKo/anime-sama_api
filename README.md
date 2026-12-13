@@ -47,9 +47,9 @@ You can customize the config at :
 ## Install locally
 
 ```bash
-git clone https://github.com/Sky-NiniKo/anime-sama_api.git
-cd anime-sama_downloader
-uv sync --extra cli
+git clone https://github.com/Mathieux83/anime-sama_api.git
+cd anime-sama_api
+uv sync --all-extras --dev
 ```
 
 ## Run

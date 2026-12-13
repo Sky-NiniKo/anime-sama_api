@@ -7,9 +7,9 @@ from datetime import datetime
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any, cast, get_args
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
-from httpx import AsyncClient
+from httpx import AsyncClient, HTTPError
 
 from .catalogue import Catalogue, Type
 from .episode import Episode
@@ -102,26 +102,159 @@ class _CatalogueCardParser(HTMLParser):
                 self._card = None
 
 
+_ANCHOR_RE = re.compile(
+    r"<a\b[^>]*\bhref\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_TAG_RE = re.compile(r"<[^>]+>")
+_META_REFRESH_RE = re.compile(
+    r"<meta\b[^>]*http-equiv\s*=\s*[\"']?refresh[\"']?[^>]*"
+    r"content\s*=\s*[\"'][^\"']*?url\s*=\s*([^\"';\s]+)",
+    re.IGNORECASE,
+)
+_JS_LOCATION_RE = re.compile(
+    r"(?:location\.replace|location\.assign)\s*\(\s*[\"']([^\"']+)[\"']\s*\)"
+    r"|location\.href\s*=\s*[\"']([^\"']+)[\"']",
+    re.IGNORECASE,
+)
+_JS_URL_VAR_RE = re.compile(
+    r"\bvar\s+\w+\s*=\s*[\"'](https?://[^\"']+)[\"']", re.IGNORECASE
+)
+_TRANSFER_HOST_RE = re.compile(
+    r"(?:transfert vers|déménage sur|demenage sur|nouvelle adresse|new address)"
+    r"\s+([a-z0-9.-]+\.[a-z]{2,})",
+    re.IGNORECASE,
+)
+
+
+def _clean_text(fragment: str) -> str:
+    return " ".join(unescape(_TAG_RE.sub(" ", fragment)).split()).casefold()
+
+
+def _origin(url: str) -> str | None:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}/"
+
+
+def _is_transfer_page(text: str, url: str) -> bool:
+    low = text.casefold()
+    return (
+        "transfert" in urlparse(url).path.casefold()
+        or "transfert vers" in low
+        or "déménage sur" in low
+        or "demenage sur" in low
+    )
+
+
+def _is_maintenance_page(text: str) -> bool:
+    low = text.casefold()
+    return "maintenance" in low or "temporairement indisponible" in low
+
+
+def _is_homepage(text: str, url: str) -> bool:
+    low = text.casefold()
+    return (
+        "anime-sama" in low
+        and "/catalogue/" in low
+        and not _is_transfer_page(text, url)
+        and not _is_maintenance_page(text)
+    )
+
+
+def _next_url(response) -> str | None:
+    text = response.text
+    current_url = str(response.url)
+
+    # 1. Provider page: the "Accéder à Anime-Sama" link.
+    for href, inner in _ANCHOR_RE.findall(text):
+        cleaned = _clean_text(inner)
+        if "anime-sama" in cleaned and ("accéder" in cleaned or "acceder" in cleaned):
+            return urljoin(current_url, unescape(href))
+
+    # 2. HTML meta refresh interstitial.
+    meta = _META_REFRESH_RE.search(text)
+    if meta:
+        return urljoin(current_url, unescape(meta.group(1)))
+
+    # 3. JS transfer page (e.g. .to/transfert/ -> .tv). This is a 200 page,
+    #    not an HTTP redirect, so follow_redirects alone cannot cross it.
+    #    The browser version also moves localStorage lists; an API client
+    #    only needs the destination origin.
+    if _is_transfer_page(text, current_url):
+        current_host = urlparse(current_url).netloc
+        for candidate in _JS_URL_VAR_RE.findall(text):
+            if urlparse(candidate).netloc != current_host:
+                return candidate
+        host = _TRANSFER_HOST_RE.search(text)
+        if host:
+            return f"https://{host.group(1)}/"
+
+    # 4. Plain JS redirect.
+    js = _JS_LOCATION_RE.search(text)
+    if js:
+        return urljoin(current_url, js.group(1) or js.group(2))
+
+    # 5. Last resort on a transfer page: a link to another anime-sama host.
+    if _is_transfer_page(text, current_url):
+        current_host = urlparse(current_url).netloc
+        for href, _inner in _ANCHOR_RE.findall(text):
+            candidate = urljoin(current_url, unescape(href))
+            parsed = urlparse(candidate)
+            if parsed.netloc != current_host and "anime-sama" in parsed.netloc:
+                return candidate
+
+    return None
+
+
 async def find_site_url(
     client: AsyncClient | None = None, provider_url="https://anime-sama.pw/"
 ) -> str | None:
+    owned_client = client is None
     client = client or AsyncClient()
+    visited: set[str] = set()
+    url = provider_url
+    try:
+        for _ in range(6):
+            if url in visited:
+                logger.warning("find_site_url: redirect cycle at %s", url)
+                return None
+            visited.add(url)
+            try:
+                response = await client.get(url, follow_redirects=True)
+            except HTTPError as exc:
+                logger.warning("find_site_url: cannot reach %s (%s)", url, exc)
+                return None
+            if response.is_error:
+                return None
 
-    response = await client.get(provider_url)
+            final_url = str(response.url)
+            if final_url != url:
+                if final_url in visited:
+                    logger.warning("find_site_url: redirect cycle at %s", final_url)
+                    return None
+                visited.add(final_url)
 
-    if response.is_error:
+            if _is_homepage(response.text, final_url):
+                return _origin(final_url)
+            if _is_maintenance_page(response.text):
+                return None
+
+            next_url = _next_url(response)
+            if not next_url:
+                return None
+            # The fragment only carries browser localStorage data on the
+            # transfer page; the API never needs it.
+            next_url = next_url.split("#", 1)[0]
+            if next_url == final_url:
+                return None
+            url = next_url
+        logger.warning("find_site_url: too many hops from %s", provider_url)
         return None
-
-    # * Sometimes need to check for the great word "anime-sama" in lowercase or uppercase but if add re.IGNORECASE it will work
-    match = re.search(
-        r"href=\"(.+?)\">Accéder à Anime-Sama", response.text, re.IGNORECASE
-    )
-
-    # * Ajouter un suive de redirection d'url au match au cas ou le site n'est pas a jour et redirige vers une autre url, puis garder l'url finale
-
-    if match:
-        redirected = await client.get(match.group(1), follow_redirects=True)
-        return str(redirected.url) + "/"
+    finally:
+        if owned_client:
+            await client.aclose()
 
 
 @dataclass(frozen=True)
