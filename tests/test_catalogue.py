@@ -14,7 +14,10 @@ async def test_seasons():
 
 @pytest.mark.asyncio
 async def test_avancement():
-    assert await catalogue_data.one_piece.news() == "La suite est prévue pour 2027."
+    assert (
+        await catalogue_data.one_piece.news()
+        == "Un remake de One Piece est prévu le 4 février 2027."
+    )
     assert await catalogue_data.gumball.news() == ""
     assert await catalogue_data.mha.news() == ""
 

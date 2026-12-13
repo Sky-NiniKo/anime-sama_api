@@ -21,7 +21,8 @@ gumball = [
     Season(f"https://anime-sama.tv/catalogue/le-monde-incroyable-de-gumball/saison{i}/")
     for i in range(1, 7)
 ] + [
-    Season("https://anime-sama.tv/catalogue/le-monde-incroyable-de-gumball/saison1hs/")
+    Season("https://anime-sama.tv/catalogue/le-monde-incroyable-de-gumball/saison1hs/"),
+    Season("https://anime-sama.tv/catalogue/le-monde-incroyable-de-gumball/saison2hs/")
 ]
 
 mha = [
