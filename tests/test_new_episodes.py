@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from anime_sama_api.top_level import AnimeSama
+from anime_sama_api.top_level import AnimeSama, find_site_url
 
 pytest_plugins = ("pytest_asyncio",)
 
@@ -208,3 +208,18 @@ def test_defensive_date_formats(raw_date, now, expected):
     episodes = parse_cards(make_card(raw_date=raw_date), now=now)
 
     assert episodes[0].timestamp == expected
+
+
+@pytest.mark.live
+@pytest.mark.asyncio
+async def test_new_episodes_live():
+    url = await find_site_url()
+    assert url is not None
+
+    episodes = await AnimeSama(url).new_episodes()
+
+    assert len(episodes) > 0
+    assert all(isinstance(episode.timestamp, datetime) for episode in episodes)
+    timestamps = [episode.timestamp for episode in episodes]
+    assert timestamps == sorted(timestamps)
+    assert all(episode.page_url.startswith(url) for episode in episodes)
