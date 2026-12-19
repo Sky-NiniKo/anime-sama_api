@@ -31,8 +31,8 @@ anime-sama
 
 You can customize the config at :
 
-- Linux: `~/.config/anime-sama_cli/config.toml`
-- Windows: `%USER%/AppData/Local/anime-sama_cli/config.toml`
+- Linux: `~/.config/anime-sama_api/config.toml`
+- Windows: `%LOCALAPPDATA%/anime-sama_api/config.toml`
 - macOS: `~/Library/Application Support/anime-sama_api/config.toml`
 
 ---
