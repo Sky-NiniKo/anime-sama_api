@@ -69,7 +69,7 @@ class Catalogue:
             self._page_error = exc
             raise
 
-        if response.is_error:
+        if response.is_error or response.is_redirect:
             self._page_error = error_for_response(response)
             raise self._page_error
 

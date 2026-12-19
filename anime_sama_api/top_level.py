@@ -145,6 +145,13 @@ class _CatalogueCardParser(HTMLParser):
             if self._div_depth == 0:
                 if self._card["name"] and self._card["url"]:
                     self.cards.append(self._card)
+                else:
+                    logger.warning(
+                        "Skipping catalogue card without a usable name or "
+                        "link (name=%r, data-url=%r)",
+                        self._card["name"] or None,
+                        self._card["url"] or None,
+                    )
                 self._card = None
 
 
@@ -156,8 +163,8 @@ def _paris_now() -> datetime:
         return datetime.now()
 
 
-# "Avant-hier" was not observed on the 2026-12-19 capture; it is kept as a
-# defensive fallback alongside the legacy absolute formats below.
+# "Avant-hier" is kept as a defensive fallback alongside the legacy
+# absolute formats below.
 _RELATIVE_DAY_OFFSETS = {"aujourd'hui": 0, "hier": 1, "avant-hier": 2}
 _RELATIVE_DATE_RE = re.compile(
     r"(Aujourd'hui|Hier|Avant-hier) · (\d{1,2}):(\d{2})", re.IGNORECASE
@@ -184,7 +191,7 @@ def _parse_release_datetime(raw_date: str, now: datetime) -> datetime | None:
     except ValueError:
         pass
 
-    short = _SHORT_DATE_RE.fullmatch(text)  # defensive: not observed live
+    short = _SHORT_DATE_RE.fullmatch(text)  # defensive fallback
     if short:
         day, month, hour, minute = (int(group) for group in short.groups())
         try:
@@ -327,7 +334,7 @@ async def _resolve_site_url_via_provider(
         except SiteRequestError as exc:
             logger.warning("find_site_url: cannot reach %s (%s)", url, exc)
             return None, False
-        if response.is_error:
+        if response.is_error or response.is_redirect:
             return None, False
 
         final_url = str(response.url)
@@ -401,11 +408,14 @@ async def _validated_cached_site_url(
     except SiteRequestError as exc:
         logger.warning("find_site_url: cached URL %s unreachable (%s)", cached, exc)
         return None
-    if response.is_error:
+    if response.is_error or response.is_redirect:
         return None
     final_url = str(response.url)
     if _is_homepage(response.text, final_url):
-        return _origin(final_url)
+        origin = _origin(final_url)
+        if origin is not None and origin != cached:
+            _write_site_url_cache(cache_path, origin)
+        return origin
     logger.warning("find_site_url: cached URL %s is no longer the homepage", cached)
     return None
 
@@ -471,7 +481,7 @@ class AnimeSama:
     async def _get_homepage_section(self, section_name: str, how_many: int = 1) -> str:
         homepage = await get_with_retries(self.client, self.site_url, sleep=self._sleep)
 
-        if homepage.is_error:
+        if homepage.is_error or homepage.is_redirect:
             raise error_for_response(homepage)
 
         sections = homepage.text.split("<!--")
@@ -622,7 +632,7 @@ class AnimeSama:
             params=params,
             sleep=self._sleep,
         )
-        if response.is_error:
+        if response.is_error or response.is_redirect:
             raise error_for_response(response)
         return response
 
@@ -654,6 +664,14 @@ class AnimeSama:
         for page_response in responses:
             if page_response is None:
                 continue
+
+            # catalogues += list(self._yield_catalogues_from(response.text))
+            # catalogues = [
+            #      *catalogue
+            #      for response in response
+            #      if not response.is_error
+            #      for catalogue in self._yield_catalogues_from(response.text)
+            #  ]
 
             catalogues.extend(self._yield_catalogues_from(page_response.text))
 

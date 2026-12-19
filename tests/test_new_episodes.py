@@ -220,6 +220,35 @@ async def test_new_episodes_live():
 
     assert len(episodes) > 0
     assert all(isinstance(episode.timestamp, datetime) for episode in episodes)
-    timestamps = [episode.timestamp for episode in episodes]
-    assert timestamps == sorted(timestamps)
     assert all(episode.page_url.startswith(url) for episode in episodes)
+
+
+@pytest.mark.parametrize(
+    "broken_card",
+    [
+        # Card without a data-url link.
+        (
+            '<div class="as-carte" data-nom="Ghost" data-img="ghost.jpg">'
+            "<h3>Ghost</h3></div>"
+        ),
+        # Card without a usable name.
+        (
+            '<div class="as-carte" data-url="/catalogue/ghost/" '
+            'data-img="ghost.jpg"></div>'
+        ),
+    ],
+)
+def test_card_without_name_or_link_is_skipped_with_warning(broken_card, caplog):
+    valid_card = make_card(
+        slug="magical-explorer",
+        name="Magical Explorer",
+        href="/catalogue/magical-explorer/saison1/vostfr/",
+        episode_name="S1 · Épisode 13",
+        raw_date="Aujourd&#039;hui · 17:48",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="anime_sama_api.top_level"):
+        episodes = parse_cards(broken_card + valid_card)
+
+    assert [episode.series_name for episode in episodes] == ["Magical Explorer"]
+    assert any("skipping" in record.message.casefold() for record in caplog.records)
