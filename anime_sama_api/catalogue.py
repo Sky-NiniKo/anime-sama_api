@@ -1,6 +1,7 @@
+import asyncio
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import date
 from html import unescape
 from typing import Literal, get_args
@@ -9,6 +10,7 @@ from httpx import AsyncClient
 
 from .langs import Lang, flags
 from .season import Season
+from .site_http import SiteRequestError, error_for_response, get_with_retries
 from .utils import remove_some_js_comments
 
 Type = Literal["Anime", "Film", "Scans", "Webtoon", "Autres"]
@@ -28,6 +30,8 @@ class Catalogue:
         languages: set[Lang] | None = None,
         image_url: str = "",
         client: AsyncClient | None = None,
+        *,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         if alternative_names is None:
             alternative_names = []
@@ -45,6 +49,8 @@ class Catalogue:
         self.name = name or url.split("/")[-2]
 
         self._page: str | None = None
+        self._page_error: SiteRequestError | None = None
+        self._sleep = sleep
         self.alternative_names = alternative_names
         self.genres = genres
         self.types = types
@@ -54,14 +60,20 @@ class Catalogue:
     async def page(self) -> str:
         if self._page is not None:
             return self._page
+        if self._page_error is not None:
+            raise self._page_error
 
-        response = await self.client.get(self.url)
+        try:
+            response = await get_with_retries(self.client, self.url, sleep=self._sleep)
+        except SiteRequestError as exc:
+            self._page_error = exc
+            raise
 
         if response.is_error:
-            self._page = ""
-        else:
-            self._page = response.text
+            self._page_error = error_for_response(response)
+            raise self._page_error
 
+        self._page = response.text
         return self._page
 
     async def seasons(self) -> list[Season]:

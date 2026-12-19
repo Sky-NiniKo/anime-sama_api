@@ -6,8 +6,9 @@ import json
 import httpx
 import pytest
 
+from anime_sama_api.catalogue import Catalogue
 from anime_sama_api.site_http import SiteRequestError, get_with_retries
-from anime_sama_api.top_level import find_site_url
+from anime_sama_api.top_level import AnimeSama, find_site_url
 
 pytest_plugins = ("pytest_asyncio",)
 
@@ -289,3 +290,246 @@ def test_find_site_url_defaults_to_pw_provider_without_hardcoded_tv():
     )
     assert "anime-sama.tv" not in resolution_source
     assert "anime-sama.tv" not in inspect.getsource(site_http)
+
+
+CATALOGUE_URL = "https://example.test/catalogue/test/"
+CATALOGUE_HTML = "<html><body>catalogue page</body></html>"
+
+
+@pytest.mark.asyncio
+async def test_catalogue_page_recovers_from_timeout():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 1:
+            raise httpx.ReadTimeout("timed out", request=request)
+        return httpx.Response(200, text=CATALOGUE_HTML)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
+        assert await catalogue.page() == CATALOGUE_HTML
+        # A successful fetch is cached: no second GET.
+        assert await catalogue.page() == CATALOGUE_HTML
+
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_catalogue_page_remembers_persistent_500():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(500, text="server error")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError) as first:
+            await catalogue.page()
+        assert "500" in str(first.value)
+        assert len(requests) == 3
+
+        # The failure is remembered: later calls raise without a new GET.
+        with pytest.raises(SiteRequestError) as second:
+            await catalogue.page()
+        assert second.value is first.value
+        assert len(requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_catalogue_page_404_fails_immediately_and_is_remembered():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(404, text="not found")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError, match="404"):
+            await catalogue.page()
+        assert len(requests) == 1
+
+        with pytest.raises(SiteRequestError, match="404"):
+            await catalogue.page()
+        assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_catalogue_accessors_raise_instead_of_returning_empty_on_failure():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(500, text="server error")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError):
+            await catalogue.seasons()
+        # Another accessor raises the same remembered error, still no new GET.
+        with pytest.raises(SiteRequestError):
+            await catalogue.news()
+
+    assert len(requests) == 3
+
+
+SITE_URL = "https://example.test/"
+
+
+def search_card_html(slug, name):
+    return (
+        f'<div class="as-carte" data-url="/catalogue/{slug}/" '
+        f'data-nom="{name}" data-img="https://example.test/{slug}.jpg">'
+        f"<h3>{name}</h3></div>"
+    )
+
+
+SEARCH_PAGE_1 = (
+    "<html><body>"
+    + search_card_html("alpha", "Alpha")
+    + '<a href="/catalogue/?search=test&page=2">2</a>'
+    + "</body></html>"
+)
+SEARCH_PAGE_2 = "<html><body>" + search_card_html("beta", "Beta") + "</body></html>"
+
+
+def make_search_handler(*, page1_status=200, page2_outcomes=None):
+    """page2_outcomes: list of statuses/exceptions consumed per page-2 hit."""
+    requests = []
+    state = {"page2_hits": 0}
+    outcomes = list(page2_outcomes or [200])
+
+    def handler(request):
+        requests.append(request)
+        if request.url.params.get("page") == "2":
+            state["page2_hits"] += 1
+            outcome = outcomes[min(state["page2_hits"] - 1, len(outcomes) - 1)]
+            if outcome == "timeout":
+                raise httpx.ReadTimeout("timed out", request=request)
+            if outcome == 200:
+                return httpx.Response(200, text=SEARCH_PAGE_2)
+            return httpx.Response(outcome, text="page 2 error")
+        if page1_status != 200:
+            return httpx.Response(page1_status, text="page 1 error")
+        return httpx.Response(200, text=SEARCH_PAGE_1)
+
+    return handler, requests, state
+
+
+@pytest.mark.asyncio
+async def test_search_recovers_from_timeout_on_page_2():
+    _delays, fake_sleep = make_sleep_recorder()
+    handler, _requests, state = make_search_handler(page2_outcomes=["timeout", 200])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
+        results = await anime_sama.search("test")
+
+    assert [catalogue.name for catalogue in results] == ["Alpha", "Beta"]
+    assert state["page2_hits"] == 2
+
+
+@pytest.mark.asyncio
+async def test_search_skips_page_2_after_persistent_500(caplog):
+    _delays, fake_sleep = make_sleep_recorder()
+    handler, _requests, state = make_search_handler(page2_outcomes=[500])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
+        with caplog.at_level("WARNING", logger="anime_sama_api.top_level"):
+            results = await anime_sama.search("test")
+
+    assert [catalogue.name for catalogue in results] == ["Alpha"]
+    assert state["page2_hits"] == 3
+    assert any("page 2" in record.message for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_search_raises_clear_error_on_persistent_page_1_500():
+    _delays, fake_sleep = make_sleep_recorder()
+    handler, requests, _state = make_search_handler(page1_status=500)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError, match="500"):
+            await anime_sama.search("test")
+
+    assert len(requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_search_raises_clear_error_on_page_1_404():
+    _delays, fake_sleep = make_sleep_recorder()
+    handler, requests, _state = make_search_handler(page1_status=404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError, match="404"):
+            await anime_sama.search("test")
+
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_search_iter_skips_page_2_on_404():
+    _delays, fake_sleep = make_sleep_recorder()
+    handler, _requests, state = make_search_handler(page2_outcomes=[404])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
+        results = [catalogue async for catalogue in anime_sama.search_iter("test")]
+
+    assert [catalogue.name for catalogue in results] == ["Alpha"]
+    assert state["page2_hits"] == 1
+
+
+@pytest.mark.asyncio
+async def test_new_episodes_raises_on_persistent_homepage_500():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(500, text="server error")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError, match="500"):
+            await anime_sama.new_episodes()
+
+    assert len(requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_new_episodes_raises_on_homepage_404():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(404, text="not found")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError, match="404"):
+            await anime_sama.new_episodes()
+
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_new_episodes_returns_empty_when_section_missing():
+    _delays, fake_sleep = make_sleep_recorder()
+
+    def handler(request):
+        return httpx.Response(200, text="<html><body>no sections here</body></html>")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
+        assert await anime_sama.new_episodes() == []

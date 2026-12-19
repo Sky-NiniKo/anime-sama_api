@@ -11,14 +11,14 @@ from pathlib import Path
 from typing import Any, cast, get_args
 from urllib.parse import urljoin, urlparse
 
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from platformdirs import user_cache_dir
 
 from .catalogue import Catalogue, Type
 from .episode import Episode
 from .langs import Lang, flagid2lang, flags
 from .season import Season
-from .site_http import SiteRequestError, get_with_retries
+from .site_http import SiteRequestError, error_for_response, get_with_retries
 from .utils import filter_literal, is_Literal
 
 logger = logging.getLogger(__name__)
@@ -362,15 +362,22 @@ class EpisodeRelease:
 
 
 class AnimeSama:
-    def __init__(self, site_url: str, client: AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        site_url: str,
+        client: AsyncClient | None = None,
+        *,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self.site_url = site_url
         self.client = client or AsyncClient()
+        self._sleep = sleep
 
     async def _get_homepage_section(self, section_name: str, how_many: int = 1) -> str:
-        homepage = await self.client.get(self.site_url)
+        homepage = await get_with_retries(self.client, self.site_url, sleep=self._sleep)
 
         if homepage.is_error:
-            return ""
+            raise error_for_response(homepage)
 
         sections = homepage.text.split("<!--")
         for index, section in enumerate(sections):
@@ -405,6 +412,7 @@ class AnimeSama:
                     languages=set(card["languages"]),
                     image_url=card["image_url"],
                     client=self.client,
+                    sleep=self._sleep,
                 )
             return
 
@@ -454,6 +462,7 @@ class AnimeSama:
                 languages=languages,
                 image_url=image_url,
                 client=self.client,
+                sleep=self._sleep,
             )
 
     def _yield_release_episodes_from(self, html: str) -> Generator[EpisodeRelease]:
@@ -497,50 +506,56 @@ class AnimeSama:
                 timestamp=datetime.strptime(timestamp, "%d/%m/%Y %H:%M"),
             )
 
+    async def _fetch_search_page(self, query: str, page: int | None = None) -> Response:
+        params: dict[str, str | int] = {"search": query}
+        if page is not None:
+            params["page"] = page
+
+        response = await get_with_retries(
+            self.client,
+            f"{self.site_url}catalogue/",
+            params=params,
+            sleep=self._sleep,
+        )
+        if response.is_error:
+            raise error_for_response(response)
+        return response
+
+    async def _fetch_later_search_page(self, query: str, page: int) -> Response | None:
+        try:
+            return await self._fetch_search_page(query, page)
+        except SiteRequestError as exc:
+            logger.warning("search: skipping page %s (%s)", page, exc)
+            return None
+
     async def search(self, query: str) -> list[Catalogue]:
-        response = (
-            await self.client.get(
-                f"{self.site_url}catalogue/", params={"search": query}
-            )
-        ).raise_for_status()
+        response = await self._fetch_search_page(query)
 
         pages_regex = re.findall(r"page=(\d+)", response.text)
 
         last_page = max((int(page) for page in pages_regex), default=1)
 
-        responses = [response] + await asyncio.gather(
-            *(
-                self.client.get(
-                    f"{self.site_url}catalogue/",
-                    params={"search": query, "page": num},
+        responses: list[Response | None] = [response]
+        responses.extend(
+            await asyncio.gather(
+                *(
+                    self._fetch_later_search_page(query, num)
+                    for num in range(2, last_page + 1)
                 )
-                for num in range(2, last_page + 1)
             )
         )
 
-        catalogues = []
-        for response in responses:
-            if response.is_error:
+        catalogues: list[Catalogue] = []
+        for page_response in responses:
+            if page_response is None:
                 continue
 
-            # catalogues += list(self._yield_catalogues_from(response.text))
-            # catalogues = [
-            #      *catalogue
-            #      for response in response
-            #      if not response.is_error
-            #      for catalogue in self._yield_catalogues_from(response.text)
-            #  ]
-
-            catalogues.extend(self._yield_catalogues_from(response.text))
+            catalogues.extend(self._yield_catalogues_from(page_response.text))
 
         return catalogues
 
     async def search_iter(self, query: str) -> AsyncIterator[Catalogue]:
-        response = (
-            await self.client.get(
-                f"{self.site_url}catalogue/", params={"search": query}
-            )
-        ).raise_for_status()
+        response = await self._fetch_search_page(query)
 
         pages_regex = re.findall(r"page=(\d+)", response.text)
 
@@ -550,15 +565,12 @@ class AnimeSama:
             yield catalogue
 
         for number in range(2, last_page + 1):
-            response = await self.client.get(
-                f"{self.site_url}catalogue/",
-                params={"search": query, "page": number},
-            )
+            page_response = await self._fetch_later_search_page(query, number)
 
-            if response.is_error:
+            if page_response is None:
                 continue
 
-            for catalogue in self._yield_catalogues_from(response.text):
+            for catalogue in self._yield_catalogues_from(page_response.text):
                 yield catalogue
 
     async def catalogues_iter(self) -> AsyncIterator[Catalogue]:

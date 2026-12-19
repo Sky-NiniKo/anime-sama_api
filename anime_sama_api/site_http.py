@@ -18,6 +18,15 @@ class SiteRequestError(httpx.HTTPError):
             self.request = request
 
 
+def error_for_response(response: httpx.Response) -> SiteRequestError:
+    """Build the clear error for a returned error status (e.g. a 4xx)."""
+    return SiteRequestError(
+        f"Request to {response.request.url} failed with status "
+        f"{response.status_code}; please try again later.",
+        request=response.request,
+    )
+
+
 async def get_with_retries(
     client: httpx.AsyncClient,
     url: str,
