@@ -1,20 +1,24 @@
 import asyncio
+import json
 import logging
 import re
-from collections.abc import AsyncIterator, Generator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from html import unescape
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any, cast, get_args
 from urllib.parse import urljoin, urlparse
 
-from httpx import AsyncClient, HTTPError
+from httpx import AsyncClient
+from platformdirs import user_cache_dir
 
 from .catalogue import Catalogue, Type
 from .episode import Episode
 from .langs import Lang, flagid2lang, flags
 from .season import Season
+from .site_http import SiteRequestError, get_with_retries
 from .utils import filter_literal, is_Literal
 
 logger = logging.getLogger(__name__)
@@ -208,50 +212,130 @@ def _next_url(response) -> str | None:
     return None
 
 
+async def _resolve_site_url_via_provider(
+    client: AsyncClient,
+    provider_url: str,
+    sleep: Callable[[float], Awaitable[None]],
+) -> tuple[str | None, bool]:
+    """Follow the provider chain; return (origin, maintenance_seen)."""
+    visited: set[str] = set()
+    url = provider_url
+    for _ in range(6):
+        if url in visited:
+            logger.warning("find_site_url: redirect cycle at %s", url)
+            return None, False
+        visited.add(url)
+        try:
+            response = await get_with_retries(
+                client, url, follow_redirects=True, sleep=sleep
+            )
+        except SiteRequestError as exc:
+            logger.warning("find_site_url: cannot reach %s (%s)", url, exc)
+            return None, False
+        if response.is_error:
+            return None, False
+
+        final_url = str(response.url)
+        if final_url != url:
+            if final_url in visited:
+                logger.warning("find_site_url: redirect cycle at %s", final_url)
+                return None, False
+            visited.add(final_url)
+
+        if _is_homepage(response.text, final_url):
+            return _origin(final_url), False
+        if _is_maintenance_page(response.text):
+            return None, True
+
+        next_url = _next_url(response)
+        if not next_url:
+            return None, False
+        # The fragment only carries browser localStorage data on the
+        # transfer page; the API never needs it.
+        next_url = next_url.split("#", 1)[0]
+        if next_url == final_url:
+            return None, False
+        url = next_url
+    logger.warning("find_site_url: too many hops from %s", provider_url)
+    return None, False
+
+
+def _site_url_cache_path(cache_path: str | Path | None) -> Path:
+    if cache_path is not None:
+        return Path(cache_path)
+    return Path(user_cache_dir("anime-sama_api")) / "last_site_url.json"
+
+
+def _read_cached_site_url(cache_path: Path) -> str | None:
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    url = data.get("url")
+    if not isinstance(url, str):
+        return None
+    return _origin(url)
+
+
+def _write_site_url_cache(cache_path: Path, origin: str) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "url": origin,
+            "resolved_at": datetime.now(UTC).isoformat(),
+        }
+        cache_path.write_text(json.dumps(payload), encoding="utf-8")
+    except OSError as exc:
+        logger.warning("find_site_url: cannot write cache %s (%s)", cache_path, exc)
+
+
+async def _validated_cached_site_url(
+    client: AsyncClient,
+    cache_path: Path,
+    sleep: Callable[[float], Awaitable[None]],
+) -> str | None:
+    cached = _read_cached_site_url(cache_path)
+    if cached is None:
+        return None
+    try:
+        response = await get_with_retries(
+            client, cached, follow_redirects=True, sleep=sleep
+        )
+    except SiteRequestError as exc:
+        logger.warning("find_site_url: cached URL %s unreachable (%s)", cached, exc)
+        return None
+    if response.is_error:
+        return None
+    final_url = str(response.url)
+    if _is_homepage(response.text, final_url):
+        return _origin(final_url)
+    logger.warning("find_site_url: cached URL %s is no longer the homepage", cached)
+    return None
+
+
 async def find_site_url(
-    client: AsyncClient | None = None, provider_url="https://anime-sama.pw/"
+    client: AsyncClient | None = None,
+    provider_url: str = "https://anime-sama.pw/",
+    *,
+    cache_path: str | Path | None = None,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> str | None:
     owned_client = client is None
     client = client or AsyncClient()
-    visited: set[str] = set()
-    url = provider_url
     try:
-        for _ in range(6):
-            if url in visited:
-                logger.warning("find_site_url: redirect cycle at %s", url)
-                return None
-            visited.add(url)
-            try:
-                response = await client.get(url, follow_redirects=True)
-            except HTTPError as exc:
-                logger.warning("find_site_url: cannot reach %s (%s)", url, exc)
-                return None
-            if response.is_error:
-                return None
-
-            final_url = str(response.url)
-            if final_url != url:
-                if final_url in visited:
-                    logger.warning("find_site_url: redirect cycle at %s", final_url)
-                    return None
-                visited.add(final_url)
-
-            if _is_homepage(response.text, final_url):
-                return _origin(final_url)
-            if _is_maintenance_page(response.text):
-                return None
-
-            next_url = _next_url(response)
-            if not next_url:
-                return None
-            # The fragment only carries browser localStorage data on the
-            # transfer page; the API never needs it.
-            next_url = next_url.split("#", 1)[0]
-            if next_url == final_url:
-                return None
-            url = next_url
-        logger.warning("find_site_url: too many hops from %s", provider_url)
-        return None
+        origin, maintenance = await _resolve_site_url_via_provider(
+            client, provider_url, sleep
+        )
+        if maintenance:
+            return None
+        if origin is not None:
+            _write_site_url_cache(_site_url_cache_path(cache_path), origin)
+            return origin
+        return await _validated_cached_site_url(
+            client, _site_url_cache_path(cache_path), sleep
+        )
     finally:
         if owned_client:
             await client.aclose()
