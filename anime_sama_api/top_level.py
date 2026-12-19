@@ -4,12 +4,13 @@ import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, cast, get_args
 from urllib.parse import urljoin, urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from httpx import AsyncClient, Response
 from platformdirs import user_cache_dir
@@ -19,7 +20,7 @@ from .episode import Episode
 from .langs import Lang, flagid2lang, flags
 from .season import Season
 from .site_http import SiteRequestError, error_for_response, get_with_retries
-from .utils import filter_literal, is_Literal
+from .utils import filter_literal
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,12 @@ class _CatalogueCardParser(HTMLParser):
         self._title_text = ""
         self._badge_active = False
         self._badge_text = ""
+        self._info_div_depth: int | None = None
+        self._episode_active = False
+        self._episode_captured = False
+        self._episode_text = ""
+        self._time_active = False
+        self._time_text = ""
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)
@@ -46,8 +53,13 @@ class _CatalogueCardParser(HTMLParser):
                 "image_url": attributes.get("data-img") or "",
                 "types": [],
                 "languages": [],
+                "page_url": "",
+                "episode_name": "",
+                "raw_date": "",
             }
             self._div_depth = 1
+            self._info_div_depth = None
+            self._episode_captured = False
             return
 
         if self._card is None:
@@ -55,12 +67,29 @@ class _CatalogueCardParser(HTMLParser):
 
         if tag == "div":
             self._div_depth += 1
+            if "as-carte-info" in classes:
+                self._info_div_depth = self._div_depth
+        elif tag == "a" and "as-carte-lien" in classes:
+            href = attributes.get("href") or ""
+            if href and not self._card["page_url"]:
+                self._card["page_url"] = href
         elif tag == "h3":
             self._title_active = True
             self._title_text = ""
-        elif tag == "span" and any(name.startswith("as-badge") for name in classes):
-            self._badge_active = True
-            self._badge_text = ""
+        elif tag == "span":
+            if any(name.startswith("as-badge") for name in classes):
+                self._badge_active = True
+                self._badge_text = ""
+            elif "as-carte-temps" in classes:
+                self._time_active = True
+                self._time_text = ""
+            elif (
+                self._info_div_depth is not None
+                and not classes
+                and not self._episode_captured
+            ):
+                self._episode_active = True
+                self._episode_text = ""
         elif tag == "img":
             language_name = (attributes.get("title") or "").strip().casefold()
             language_by_name = {
@@ -84,6 +113,10 @@ class _CatalogueCardParser(HTMLParser):
             self._title_text += data
         if self._badge_active:
             self._badge_text += data
+        if self._episode_active:
+            self._episode_text += data
+        if self._time_active:
+            self._time_text += data
 
     def handle_endtag(self, tag: str) -> None:
         if self._card is None:
@@ -98,12 +131,74 @@ class _CatalogueCardParser(HTMLParser):
             if badge:
                 self._card["types"].append(badge)
             self._badge_active = False
+        elif tag == "span" and self._time_active:
+            self._card["raw_date"] = self._time_text.strip()
+            self._time_active = False
+        elif tag == "span" and self._episode_active:
+            self._card["episode_name"] = self._episode_text.strip()
+            self._episode_active = False
+            self._episode_captured = True
         elif tag == "div":
+            if self._info_div_depth == self._div_depth:
+                self._info_div_depth = None
             self._div_depth -= 1
             if self._div_depth == 0:
                 if self._card["name"] and self._card["url"]:
                     self.cards.append(self._card)
                 self._card = None
+
+
+def _paris_now() -> datetime:
+    """Naive Europe/Paris wall-clock now (the homepage shows Paris times)."""
+    try:
+        return datetime.now(ZoneInfo("Europe/Paris")).replace(tzinfo=None)
+    except ZoneInfoNotFoundError:  # tzdata may be absent on Windows
+        return datetime.now()
+
+
+# "Avant-hier" was not observed on the 2026-12-19 capture; it is kept as a
+# defensive fallback alongside the legacy absolute formats below.
+_RELATIVE_DAY_OFFSETS = {"aujourd'hui": 0, "hier": 1, "avant-hier": 2}
+_RELATIVE_DATE_RE = re.compile(
+    r"(Aujourd'hui|Hier|Avant-hier) · (\d{1,2}):(\d{2})", re.IGNORECASE
+)
+_SHORT_DATE_RE = re.compile(r"(\d{1,2})/(\d{1,2}) · (\d{1,2}):(\d{2})")
+
+
+def _parse_release_datetime(raw_date: str, now: datetime) -> datetime | None:
+    # The parser already decodes entities (convert_charrefs=True); unescape
+    # again so this helper stays correct on raw text too.
+    text = " ".join(unescape(raw_date).replace("’", "'").split())
+
+    relative = _RELATIVE_DATE_RE.fullmatch(text)
+    if relative:
+        day_offset = _RELATIVE_DAY_OFFSETS[relative.group(1).casefold()]
+        try:
+            release_time = time(int(relative.group(2)), int(relative.group(3)))
+        except ValueError:
+            return None
+        return datetime.combine(now.date() - timedelta(days=day_offset), release_time)
+
+    try:
+        return datetime.strptime(text, "%d/%m/%Y %H:%M")  # legacy format
+    except ValueError:
+        pass
+
+    short = _SHORT_DATE_RE.fullmatch(text)  # defensive: not observed live
+    if short:
+        day, month, hour, minute = (int(group) for group in short.groups())
+        try:
+            parsed = datetime(now.year, month, day, hour, minute)
+        except ValueError:
+            return None
+        if parsed > now:
+            try:
+                parsed = parsed.replace(year=now.year - 1)
+            except ValueError:
+                return None
+        return parsed
+
+    return None
 
 
 _ANCHOR_RE = re.compile(
@@ -465,45 +560,55 @@ class AnimeSama:
                 sleep=self._sleep,
             )
 
-    def _yield_release_episodes_from(self, html: str) -> Generator[EpisodeRelease]:
-        for match in re.finditer(
-            r"href=\"/(catalogue\/.+)\"[\W\w]+?src=\"(.+?)\"[\W\w]+?>.*\n?<[\W\w]+?>.*\n?<[\W\w]+?>(.*)\n?<[\W\w]+?>.*\n?<[\W\w]+?\">([\W\w]*?)\n?</[\W\w]+?>(.*)\n?<[\W\w]+?>.*\n?<[\W\w]+?>(.*)\n?<[\W\w]+?>(.*)\n?<",
-            html,
-        ):
-            (
-                season_url,
-                image_url,
-                types,
-                language_str,
-                series_name,
-                episode_name,
-                timestamp,
-            ) = match.groups()
-            season_url = self.site_url + season_url
+    def _yield_release_episodes_from(
+        self, html: str, now: datetime | None = None
+    ) -> Generator[EpisodeRelease]:
+        reference = now if now is not None else _paris_now()
+        parser = _CatalogueCardParser()
+        parser.feed(html)
 
-            types = types.split(", ") if types else ["Anime"]
-
-            def not_in_literal(value: Any, season_url=season_url) -> None:
+        for card in parser.cards:
+            page_href = card["page_url"]
+            episode_name = card["episode_name"]
+            languages = card["languages"]
+            timestamp = (
+                _parse_release_datetime(card["raw_date"], reference)
+                if card["raw_date"]
+                else None
+            )
+            if (
+                not page_href
+                or not episode_name
+                or timestamp is None
+                or len(languages) != 1
+            ):
                 logger.warning(
-                    f"Error while parsing '{value}'. \nPlease report this to the developer with URL: {season_url} (from homepage)"
+                    "new_episodes: skipping unreadable homepage card '%s'",
+                    card["name"] or page_href or "?",
+                )
+                continue
+
+            page_url = urljoin(self.site_url, page_href)
+
+            def not_in_literal(value: Any, page_url=page_url) -> None:
+                logger.warning(
+                    f"Error while parsing '{value}'. \nPlease report this to the developer with URL: {page_url} (from homepage)"
                 )
 
+            raw_types = card["types"] or ["Anime"]
             types_checked = cast(
                 tuple[Type],
-                tuple(filter_literal(types, Type, not_in_literal)),
+                tuple(filter_literal(raw_types, Type, not_in_literal)),
             )
 
-            language = re.findall(r"title=\"(.+?)\"", language_str)[0]
-            is_Literal(language, Lang, not_in_literal)
-
             yield EpisodeRelease(
-                page_url=season_url,
-                image_url=image_url,
-                series_name=series_name,
+                page_url=page_url,
+                image_url=card["image_url"],
+                series_name=card["name"],
                 types=types_checked,
-                language=language,
+                language=languages[0],
                 episode_name=episode_name,
-                timestamp=datetime.strptime(timestamp, "%d/%m/%Y %H:%M"),
+                timestamp=timestamp,
             )
 
     async def _fetch_search_page(self, query: str, page: int | None = None) -> Response:
@@ -584,12 +689,12 @@ class AnimeSama:
         # Get from homepage, return value should be change
         raise NotImplementedError
 
-    async def new_episodes(self) -> list[EpisodeRelease]:
+    async def new_episodes(self, now: datetime | None = None) -> list[EpisodeRelease]:
         """
         Return the new available episodes on anime-sama using the homepage sorted from oldest to newest.
         """
         section = await self._get_homepage_section("ajouts animes", 4)
-        release_episodes = list(self._yield_release_episodes_from(section))
+        release_episodes = list(self._yield_release_episodes_from(section, now=now))
         return release_episodes[::-1]
 
     """async def new_scans(self) -> list[Scan]:
