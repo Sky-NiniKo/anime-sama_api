@@ -3,6 +3,7 @@ import pytest
 from .data import catalogue_data, season_data
 
 pytest_plugins = ("pytest_asyncio",)
+pytestmark = pytest.mark.live
 
 
 @pytest.mark.asyncio

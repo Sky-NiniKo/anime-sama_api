@@ -2,6 +2,7 @@ from .catalogue import Catalogue
 from .episode import Episode, Languages, Players
 from .langs import Lang, LangId, flags, id2lang, lang2ids
 from .season import Season
+from .site_http import SiteRequestError
 from .top_level import AnimeSama, find_site_url
 
 try:
@@ -37,6 +38,7 @@ __all__ = [
     "Languages",
     "Players",
     "Season",
+    "SiteRequestError",
     "download",
     "find_site_url",
     "flags",

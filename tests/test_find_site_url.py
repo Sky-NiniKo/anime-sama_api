@@ -11,6 +11,7 @@ import pytest
 from anime_sama_api.top_level import AnimeSama, find_site_url
 
 pytest_plugins = ("pytest_asyncio",)
+pytestmark = pytest.mark.live
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -22,6 +23,4 @@ async def test_find_site_url_resolves_current_site():
     assert url.endswith("/")
 
     results = await AnimeSama(url).search("one piece")
-    assert any(
-        catalogue.url.endswith("/catalogue/one-piece/") for catalogue in results
-    )
+    assert any(catalogue.url.endswith("/catalogue/one-piece/") for catalogue in results)

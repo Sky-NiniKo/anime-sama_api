@@ -5,6 +5,7 @@ from anime_sama_api.top_level import AnimeSama
 from .data import catalogue_data
 
 pytest_plugins = ("pytest_asyncio",)
+pytestmark = pytest.mark.live
 anime_sama = AnimeSama(site_url="https://anime-sama.tv/")
 
 
