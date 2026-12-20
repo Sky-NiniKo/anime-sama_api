@@ -1,4 +1,5 @@
-This project is archive. Please see https://github.com/Mathieux83/anime-sama_api for a maintain fork
+> [!WARNING]
+> This project is archive. Please see https://github.com/Mathieux83/anime-sama_api for a maintain fork
 
 # Anime-Sama API
 An API for anime-sama, also provides a CLI to download videos.
