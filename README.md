@@ -1,4 +1,4 @@
-This project is archive. I do not have the time to work on it anymore. I may make some small fixes if a breaking issue arises. 
+This project is archive. Please see https://github.com/Mathieux83/anime-sama_api for a maintain fork
 
 # Anime-Sama API
 An API for anime-sama, also provides a CLI to download videos.
